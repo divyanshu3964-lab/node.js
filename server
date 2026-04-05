@@ -1,0 +1,185 @@
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const path = require('path');
+const fs = require('fs');
+const { MongoClient } = require('mongodb');
+const Grid = require('gridfs-stream');
+const multer = require('multer');
+
+require('dotenv').config();
+
+const app = express();
+
+// Middleware
+app.use(helmet());
+app.use(cors());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100 // limit each IP to 100 requests per windowMs
+});
+app.use(limiter);
+
+// MongoDB Connection
+const connectDB = async () => {
+  try {
+    await mongoose.connect(process.env.MONGODB_URI, {
+      useNewUrlParser: true,
+      useUnifiedTopology: true,
+    });
+    console.log('MongoDB connected');
+    
+    // Initialize GridFS
+    const conn = mongoose.connection;
+    Grid.mongo = mongoose.mongo;
+    global.gfs = Grid(conn.db);
+  } catch (error) {
+    console.error('MongoDB connection error:', error);
+    process.exit(1);
+  }
+};
+
+// File Schema
+const fileSchema = new mongoose.Schema({
+  filename: { type: String, required: true },
+  contentType: { type: String, required: true },
+  size: { type: Number, required: true },
+  uploadDate: { type: Date, default: Date.now },
+  fileId: { type: mongoose.Types.ObjectId, required: true }
+});
+
+const File = mongoose.model('File', fileSchema);
+
+// Multer storage for GridFS
+const storage = multer.memoryStorage();
+const upload = multer({ storage });
+
+// Create uploads directory if using local storage
+const uploadDir = process.env.BASE_UPLOAD_DIR || './uploads';
+if (!fs.existsSync(uploadDir)) {
+  fs.mkdirSync(uploadDir, { recursive: true });
+}
+
+// Routes
+
+// POST /files - Upload file
+app.post('/files', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file uploaded' });
+    }
+
+    const { originalname, mimetype, size, buffer } = req.file;
+
+    // Store in GridFS
+    const conn = mongoose.connection;
+    const db = conn.db;
+    const bucket = new mongoose.mongo.GridFSBucket(db, { bucketName: 'files' });
+    
+    const uploadStream = bucket.openUploadStream(originalname);
+    uploadStream.write(buffer);
+    uploadStream.end();
+
+    uploadStream.on('finish', async () => {
+      const fileDoc = new File({
+        filename: originalname,
+        contentType: mimetype,
+        size: size,
+        fileId: uploadStream.id
+      });
+
+      await fileDoc.save();
+      
+      res.status(201).json({
+        message: 'File uploaded successfully',
+        file: {
+          id: fileDoc._id,
+          filename: fileDoc.filename,
+          size: fileDoc.size,
+          contentType: fileDoc.contentType,
+          uploadDate: fileDoc.uploadDate
+        }
+      });
+    });
+
+  } catch (error) {
+    console.error('Upload error:', error);
+    res.status(500).json({ error: 'Upload failed' });
+  }
+});
+
+// GET /files - List all files
+app.get('/files', async (req, res) => {
+  try {
+    const files = await File.find({}).sort({ uploadDate: -1 });
+    res.json({
+      files: files.map(file => ({
+        id: file._id,
+        filename: file.filename,
+        size: file.size,
+        contentType: file.contentType,
+        uploadDate: file.uploadDate
+      }))
+    });
+  } catch (error) {
+    console.error('List files error:', error);
+    res.status(500).json({ error: 'Failed to list files' });
+  }
+});
+
+// DELETE /files/:id - Delete file
+app.delete('/files/:id', async (req, res) => {
+  try {
+    const file = await File.findById(req.params.id);
+    if (!file) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    // Delete from GridFS
+    const bucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'files' });
+    await bucket.delete(file.fileId);
+
+    // Delete metadata
+    await File.findByIdAndDelete(req.params.id);
+
+    res.json({ message: 'File deleted successfully' });
+  } catch (error) {
+    console.error('Delete error:', error);
+    res.status(500).json({ error: 'Failed to delete file' });
+  }
+});
+
+// Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'OK', timestamp: new Date().toISOString() });
+});
+
+// 404 handler
+app.use('*', (req, res) => {
+  res.status(404).json({ error: 'Route not found' });
+});
+
+// Error handler
+app.use((err, req, res, next) => {
+  console.error(err.stack);
+  res.status(500).json({ error: 'Something went wrong!' });
+});
+
+const PORT = process.env.PORT || 3000;
+
+const startServer = async () => {
+  await connectDB();
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+};
+
+startServer();
+
+module.exports = app;
